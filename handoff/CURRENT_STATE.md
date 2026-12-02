@@ -1,6 +1,6 @@
 # Current State / Handoff
 
-**Date context:** 2026-12-01 (verified against local repository).
+**Date context:** 2026-12-02 (verified against local repository).
 
 ## Project
 XAUUSD Continuous Research Assistant — research-only, Exness MT5 `XAUUSDm`, M15/H1/H4/D1.
@@ -35,12 +35,17 @@ XAUUSD Continuous Research Assistant — research-only, Exness MT5 `XAUUSDm`, M1
   - `app/services/key_zone_engine.py`: added `suspicious_gap` warnings in `analyze_zones` and `symbol` parameter validation in `build_key_zone_snapshot`.
   - Removed unused `app/api/` directory.
   - Added tests in `tests/test_market_state_engine.py`, `tests/test_temporal_integrity.py`, `tests/test_api.py`, and `tests/test_monitor.py`.
-- **Test baseline:** `python -m pytest -q` executed on 2026-12-01 after final code/test edit → **49 passed in 1.94s** (44 existing + 5 new audit/monitor/API tests).
+- **Phase 3 — C1/C2 (Implemented & Unit/Integration Tested):**
+  - `specs/market-state-engine.md` and `specs/key-zone-engine.md` updated with `definition_version` and `input_window` provenance contracts.
+  - `app/services/market_state_engine.py`: unified `TIMEFRAMES` from `mt5_feed`, normalized swing/`data_through` timestamps to UTC, and added `definition_version` (`"market_state_v1"`) + `input_window`.
+  - `app/services/key_zone_engine.py`: normalized UTC keys (`_utc_iso`) for `row_index`/`formed_after`/`data_through` and added `definition_version` (`"key_zone_v1"`) + `input_window`.
+  - `tests/test_measurement_integrity.py` (4 tests) added covering provenance across all 4 timeframes, naive-datetime UTC normalization, `equal_within_noise`, and confluence intersection/non-score invariants.
+- **Test baseline:** `python -m pytest -q` executed on 2026-12-02 after final code/test edit → **53 passed in 2.26s** (49 existing + 4 new Phase 3 measurement integrity tests).
 - **Governance & Skill Standard:** Unified POS v1 + `SKILL_ENGINEERING_STANDARD.md` v1.0; all 10 skills remain `Draft` in `skills/README.md` and `audit/skill-reviews/` pending 5-scenario SES tests.
 - **Runtime / live MT5 / production DB:** `Not verified` (tests use SQLite `test_research.db` and in-memory SQLite with mocked MT5 feed).
 
 ## Next task
-1. **Phase 3 — C1/C2 (Measurement integrity):** Audit and harden Market State Engine edge cases (missing/sparse bars, zero-range/zero-ATR handling) and Key Zone Engine provenance/consistency.
+1. **Phase 4 — D1/D2 (Research foundation):** Explicit event definitions, hypothesis evaluation protocol, and chronological out-of-sample validation (`experiments/` + service/API).
 2. **Runtime verification (when MT5/DB available):** Validate live Exness MT5 session/rollover timestamps and PostgreSQL schema/migrations.
 
 ## Immediate onboarding checklist for next agent

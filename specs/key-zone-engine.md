@@ -1,6 +1,6 @@
 # Key Zone Engine Specification
 
-**Status: Active baseline (B1/B2 — Point-in-time ATR & Temporal Reconstruction).**
+**Status: Active baseline (B1/B2 Temporal + C2 Measurement Integrity).**
 
 ## Temporal & Point-in-Time Semantics (B1/B2)
 - All candle timestamps are normalized to UTC.
@@ -10,3 +10,4 @@
 - **Reaction observations:** Post-formation approaches (`formed_index + 1 .. len(rows) - 1`) are non-overlapping (`REACTION_HORIZON = 5`), incomplete horizons are explicitly `censored`, and each episode's `reaction_atr` / `adverse_excursion_atr` is normalized by `atr14[touch_index]`.
 - **Historical reconstruction (`as_of`):** `build_key_zone_snapshot(db, ..., as_of=T)` filters `Candle.time <= T` (UTC) so no candle after `T` can influence zones or observations.
 - **Confluence:** Direct common price intersection across `>= 2` timeframes; no transitive chaining; no predictive score or confidence claim.
+- **Provenance (C2):** Outputs include `definition_version` (`"key_zone_v1"`) and `input_window` (`candle_count`, `first_candle_utc`, `last_candle_utc`) with UTC-normalized timestamps.

@@ -8,7 +8,10 @@ from sqlalchemy import select
 from app.models.entities import Candle
 from app.core.config import settings
 from app.services.data_health import TIMEFRAME_INTERVALS, detect_gaps
-from app.services.market_state_engine import TIMEFRAMES, _swing_points
+from app.services.market_state_engine import _swing_points
+from app.services.mt5_feed import TIMEFRAMES
+
+DEFINITION_VERSION = "key_zone_v1"
 
 CLUSTER_THRESHOLD_ATR = 0.35
 MAX_CLUSTER_SPAN_ATR = 0.65  # exploratory; validate against historical samples
@@ -21,6 +24,11 @@ def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _utc_iso(value: datetime | str) -> str:
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    return _ensure_utc(dt).isoformat()
 
 
 def compute_atr14_series(rows) -> list[float | None]:
@@ -150,19 +158,26 @@ def _confluence_groups(states):
 
 
 def analyze_zones(rows, timeframe, max_zones=6):
+    input_window = {
+        'candle_count': len(rows),
+        'first_candle_utc': _utc_iso(rows[0].time) if rows else None,
+        'last_candle_utc': _utc_iso(rows[-1].time) if rows else None,
+    }
     if len(rows) < 40:
-        return {'timeframe': timeframe, 'status': 'insufficient_data', 'zones': [],
-                'warnings': ['Need at least 40 closed candles']}
+        return {'timeframe': timeframe, 'status': 'insufficient_data',
+                'definition_version': DEFINITION_VERSION, 'input_window': input_window,
+                'zones': [], 'warnings': ['Need at least 40 closed candles']}
     atr_series = compute_atr14_series(rows)
     atr = atr_series[-1]
     if atr is None or atr <= 0:
-        return {'timeframe': timeframe, 'status': 'insufficient_data', 'zones': [],
-                'warnings': ['ATR must be positive']}
+        return {'timeframe': timeframe, 'status': 'insufficient_data',
+                'definition_version': DEFINITION_VERSION, 'input_window': input_window,
+                'zones': [], 'warnings': ['ATR must be positive']}
     highs, lows = _swing_points(rows)
-    row_index = {r.time.isoformat(): i for i, r in enumerate(rows)}
+    row_index = {_utc_iso(r.time): i for i, r in enumerate(rows)}
     raw_points = (
-        [{'price': x['price'], 'time': x['time'], 'kind': 'swing_high'} for x in highs]
-        + [{'price': x['price'], 'time': x['time'], 'kind': 'swing_low'} for x in lows]
+        [{'price': x['price'], 'time': _utc_iso(x['time']), 'kind': 'swing_high'} for x in highs]
+        + [{'price': x['price'], 'time': _utc_iso(x['time']), 'kind': 'swing_low'} for x in lows]
     )
     points = []
     for p in raw_points:
@@ -176,7 +191,7 @@ def analyze_zones(rows, timeframe, max_zones=6):
 
     clusters = _bounded_clusters(points, atr=None)
     latest = rows[-1]
-    recent_times = {r.time.isoformat() for r in rows[-50:]}
+    recent_times = {_utc_iso(r.time) for r in rows[-50:]}
     candidates = []
     for group in clusters:
         if len(group) < 2:
@@ -207,7 +222,7 @@ def analyze_zones(rows, timeframe, max_zones=6):
             'distance_from_latest_close_atr': round((center - latest.close) / atr, 3),
             'evidence': 'clustered_confirmed_swings',
             'quality': 'unrated', 'breakout_quality': 'not_evaluated',
-            'formed_after': rows[formed_index].time.isoformat(),
+            'formed_after': _utc_iso(rows[formed_index].time),
             'formation_atr14': round(formation_atr, 6),
             **observations,
         })
@@ -223,7 +238,8 @@ def analyze_zones(rows, timeframe, max_zones=6):
             warnings.append(f'{suspicious_count} suspicious_gap(s) detected in analysis window')
     return {
         'timeframe': timeframe, 'status': 'observed',
-        'data_through': latest.time.isoformat(), 'atr14': round(atr, 6),
+        'definition_version': DEFINITION_VERSION, 'input_window': input_window,
+        'data_through': _utc_iso(latest.time), 'atr14': round(atr, 6),
         'cluster_threshold_atr': CLUSTER_THRESHOLD_ATR,
         'max_cluster_span_atr': MAX_CLUSTER_SPAN_ATR,
         'zones': candidates[:max_zones], 'total_candidate_zones': len(candidates),
@@ -252,6 +268,7 @@ def build_key_zone_snapshot(db, symbol=None, limit=300, max_zones=6, as_of: date
         states[tf] = analyze_zones(list(reversed(rows)), tf, max_zones)
     return {
         'symbol': target_symbol,
+        'definition_version': DEFINITION_VERSION,
         'generated_at_utc': datetime.now(timezone.utc).isoformat(),
         'as_of_utc': ref_as_of.isoformat() if ref_as_of is not None else None,
         'mode': 'candidate_zones_with_observations', 'timeframes': states,

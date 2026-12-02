@@ -49,7 +49,9 @@ A phase with passing unit tests but unverified runtime/DB behavior is **Code/Tes
   - `Key Zone Engine` (C2) verifies geometry, bounded clustering, censoring, non-overlapping horizons, and confluence provenance without transitive chaining.
   - No uncalibrated score, strength rating, or implicit predictive claim in outputs.
   - Edge-case and consistency tests pass across all 4 timeframes (`M15`, `H1`, `H4`, `D1`).
-- **Current status:** **`Pending`** (baseline engine code exists; formal C1/C2 audit and edge-case hardening next).
+- **Current status:**
+  - C1 / C2 Code & Tests: **`Implemented` & `Tested`** (`tests/test_measurement_integrity.py`, `tests/test_market_state_engine.py`, `tests/test_key_zone_clustering.py`, `tests/test_zone_observations.py`, `tests/test_observation_integrity.py`).
+  - Real `XAUUSDm` DB measurement check: **`Not verified`**.
 
 ---
 

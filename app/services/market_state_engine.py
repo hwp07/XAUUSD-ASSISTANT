@@ -5,18 +5,26 @@ from sqlalchemy import select
 from app.models.entities import Candle
 from app.core.config import settings
 from app.services.data_health import TIMEFRAME_INTERVALS, detect_gaps
+from app.services.mt5_feed import TIMEFRAMES
 
-TIMEFRAMES = ("D1", "H4", "H1", "M15")
+DEFINITION_VERSION = "market_state_v1"
 SWING_NOISE_ATR = 0.10  # Descriptive threshold; calibrate against historical examples.
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
 
 def _swing_points(rows, left=2, right=2):
     highs, lows = [], []
     for i in range(left, len(rows)-right):
         window = rows[i-left:i+right+1]
         if all(rows[i].high > x.high for j,x in enumerate(window) if j != left):
-            highs.append({"time":rows[i].time.isoformat(),"price":rows[i].high})
+            highs.append({"time":_ensure_utc(rows[i].time).isoformat(),"price":rows[i].high})
         if all(rows[i].low < x.low for j,x in enumerate(window) if j != left):
-            lows.append({"time":rows[i].time.isoformat(),"price":rows[i].low})
+            lows.append({"time":_ensure_utc(rows[i].time).isoformat(),"price":rows[i].low})
     return highs, lows
 
 def _compare(a, b, tolerance):
@@ -42,7 +50,12 @@ def _alignment(states):
 
 def analyze_candles(rows, timeframe):
     n=len(rows)
-    result={"timeframe":timeframe,"candles":n,"status":"insufficient_data","warnings":[]}
+    input_window={
+        "candle_count":n,
+        "first_candle_utc":_ensure_utc(rows[0].time).isoformat() if n else None,
+        "last_candle_utc":_ensure_utc(rows[-1].time).isoformat() if n else None,
+    }
+    result={"timeframe":timeframe,"candles":n,"status":"insufficient_data","definition_version":DEFINITION_VERSION,"input_window":input_window,"warnings":[]}
     if n<30:
         result["warnings"].append("Need at least 30 closed candles")
         return result
@@ -80,7 +93,7 @@ def analyze_candles(rows, timeframe):
         suspicious_count=sum(1 for g in detect_gaps([r.time for r in rows],timeframe) if g["gap_type"]=="suspicious_gap")
         if suspicious_count:
             result["warnings"].append(f"{suspicious_count} suspicious_gap(s) detected in analysis window")
-    result.update({"status":"observed","data_through":last.time.isoformat(),"structure":structure,
+    result.update({"status":"observed","data_through":_ensure_utc(last.time).isoformat(),"structure":structure,
         "confirmed_swings":{"highs":highs,"lows":lows},"swing_comparison":swing_comparison,
         "volatility":{"atr14":round(atr,6),"median_range_previous_20":round(median_range,6)},
         "last_candle":{"direction":direction,"body_to_range":round(body/rng,4) if rng>0 else None,
@@ -89,12 +102,6 @@ def analyze_candles(rows, timeframe):
             "range_to_atr":round(rng/atr,4) if atr>0 else None},
         "close_breakout_previous_20":breakout_metrics})
     return result
-
-def _ensure_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
-
 
 def build_market_snapshot(db, symbol=None, limit=300, as_of: datetime | None = None):
     symbol=symbol or settings.mt5_symbol
@@ -108,7 +115,7 @@ def build_market_snapshot(db, symbol=None, limit=300, as_of: datetime | None = N
             stmt = stmt.where(Candle.time<=ref_as_of)
         rows=db.scalars(stmt.order_by(Candle.time.desc()).limit(limit)).all()
         states[tf]=analyze_candles(list(reversed(rows)),tf)
-    return {"symbol":symbol,"generated_at_utc":datetime.now(timezone.utc).isoformat(),
+    return {"symbol":symbol,"definition_version":DEFINITION_VERSION,"generated_at_utc":datetime.now(timezone.utc).isoformat(),
         "as_of_utc": ref_as_of.isoformat() if ref_as_of is not None else None,
         "mode":"observations_only",
         "timeframes":states,"cross_timeframe":_alignment(states),

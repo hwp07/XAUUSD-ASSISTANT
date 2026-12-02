@@ -1,11 +1,11 @@
 """Phase 1.3.2.1 integrity regression tests."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from app.services import key_zone_engine as engine
 
 
 def candle(i, high=110, low=109):
-    return SimpleNamespace(time=datetime(2026, 1, 1) + timedelta(hours=i),
+    return SimpleNamespace(time=datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(hours=i),
                            high=high, low=low, close=(high + low) / 2, open=low)
 
 
