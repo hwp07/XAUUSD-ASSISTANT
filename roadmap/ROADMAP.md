@@ -1,6 +1,7 @@
 # Project Roadmap
 
 Priority is dependency-based, not feature-driven. Reassess after each phase.
+See `roadmap/PHASE_GATES.md` for the formal exit criteria (gate checklist) required to close each phase.
 
 ## Phase 0 — Governance and baseline
 - Install and reconcile this operating pack.

@@ -4,6 +4,7 @@ from statistics import median
 from sqlalchemy import select
 from app.models.entities import Candle
 from app.core.config import settings
+from app.services.data_health import TIMEFRAME_INTERVALS, detect_gaps
 
 TIMEFRAMES = ("D1", "H4", "H1", "M15")
 SWING_NOISE_ATR = 0.10  # Descriptive threshold; calibrate against historical examples.
@@ -72,7 +73,13 @@ def analyze_candles(rows, timeframe):
         "close_location_in_range":round(close_location,4) if close_location is not None else None,
         "range_to_atr":round(rng/atr,4) if atr>0 else None,
         "follow_through":"not_yet_observed" if breakout!="none" else "not_applicable"}
-    if atr==0: result["warnings"].append("ATR is zero; inspect price feed")
+    if atr<=0:
+        structure="undetermined"
+        result["warnings"].append("ATR is zero; inspect price feed")
+    if timeframe in TIMEFRAME_INTERVALS:
+        suspicious_count=sum(1 for g in detect_gaps([r.time for r in rows],timeframe) if g["gap_type"]=="suspicious_gap")
+        if suspicious_count:
+            result["warnings"].append(f"{suspicious_count} suspicious_gap(s) detected in analysis window")
     result.update({"status":"observed","data_through":last.time.isoformat(),"structure":structure,
         "confirmed_swings":{"highs":highs,"lows":lows},"swing_comparison":swing_comparison,
         "volatility":{"atr14":round(atr,6),"median_range_previous_20":round(median_range,6)},
@@ -83,15 +90,27 @@ def analyze_candles(rows, timeframe):
         "close_breakout_previous_20":breakout_metrics})
     return result
 
-def build_market_snapshot(db, symbol=None, limit=300):
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def build_market_snapshot(db, symbol=None, limit=300, as_of: datetime | None = None):
     symbol=symbol or settings.mt5_symbol
     if symbol!=settings.mt5_symbol: raise ValueError("Only the configured MT5 symbol is supported")
     if not 30<=limit<=2000: raise ValueError("limit must be between 30 and 2000")
+    ref_as_of = _ensure_utc(as_of) if as_of is not None else None
     states={}
     for tf in TIMEFRAMES:
-        rows=db.scalars(select(Candle).where(Candle.symbol==symbol,Candle.timeframe==tf).order_by(Candle.time.desc()).limit(limit)).all()
+        stmt = select(Candle).where(Candle.symbol==symbol,Candle.timeframe==tf)
+        if ref_as_of is not None:
+            stmt = stmt.where(Candle.time<=ref_as_of)
+        rows=db.scalars(stmt.order_by(Candle.time.desc()).limit(limit)).all()
         states[tf]=analyze_candles(list(reversed(rows)),tf)
-    return {"symbol":symbol,"generated_at_utc":datetime.now(timezone.utc).isoformat(),"mode":"observations_only",
+    return {"symbol":symbol,"generated_at_utc":datetime.now(timezone.utc).isoformat(),
+        "as_of_utc": ref_as_of.isoformat() if ref_as_of is not None else None,
+        "mode":"observations_only",
         "timeframes":states,"cross_timeframe":_alignment(states),
         "limitations":["Swing pivots require two right-side closed candles", "Swing noise tolerance is 0.10 ATR and not empirically calibrated",
             "Previous-20 breakout is not a validated key zone", "Breakout follow-through requires later closed candles and is not yet assessed",

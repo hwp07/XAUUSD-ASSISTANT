@@ -26,8 +26,9 @@ def sync_once():
                 ).order_by(Candle.time.desc()).limit(1))
             result["latest_utc"] = latest.isoformat() if latest else None
             results.append(result)
-            log.info("%s fetched=%s inserted=%s skipped=%s latest=%s",
-                     tf, result["fetched"], result["inserted"], result["skipped"], result["latest_utc"])
+            log.info("%s status=%s fetched=%s accepted=%s rejected=%s inserted=%s skipped=%s latest=%s",
+                     tf, result["status"], result["fetched"], result["accepted"], result["rejected"],
+                     result["inserted"], result["skipped"], result["latest_utc"])
         except Exception:
             log.exception("Failed syncing %s; other timeframes continue", tf)
     return results

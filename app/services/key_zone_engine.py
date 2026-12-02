@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from app.models.entities import Candle
 from app.core.config import settings
+from app.services.data_health import TIMEFRAME_INTERVALS, detect_gaps
 from app.services.market_state_engine import TIMEFRAMES, _swing_points
 
 CLUSTER_THRESHOLD_ATR = 0.35
@@ -16,17 +17,45 @@ SWING_CONFIRMATION_BARS = 2
 REACTION_HORIZON = 5
 
 
-def _bounded_clusters(points, atr):
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def compute_atr14_series(rows) -> list[float | None]:
+    """Compute point-in-time ATR14 at each bar index using only bars <= i."""
+    n = len(rows)
+    if n == 0:
+        return []
+    trs = [0.0]
+    for i in range(1, n):
+        trs.append(
+            max(
+                rows[i].high - rows[i].low,
+                abs(rows[i].high - rows[i - 1].close),
+                abs(rows[i].low - rows[i - 1].close),
+            )
+        )
+    series: list[float | None] = [None] * n
+    for i in range(14, n):
+        series[i] = sum(trs[i - 13 : i + 1]) / 14.0
+    return series
+
+
+def _bounded_clusters(points, atr=None):
     """Group sorted pivots only while *entire* cluster remains within a cap.
 
     Prevents chaining (A near B, B near C, but A far from C).
+    When atr is None, uses each pivot's point-in-time confirm_atr.
     """
-    threshold = CLUSTER_THRESHOLD_ATR * atr
-    max_span = MAX_CLUSTER_SPAN_ATR * atr
     clusters = []
     for point in sorted(points, key=lambda p: (p['price'], p['time'], p['kind'])):
         if clusters:
             last = clusters[-1]
+            ref_atr = atr if atr is not None else min(last[-1]['confirm_atr'], point['confirm_atr'])
+            threshold = CLUSTER_THRESHOLD_ATR * ref_atr
+            max_span = MAX_CLUSTER_SPAN_ATR * ref_atr
             gap = point['price'] - last[-1]['price']
             full_span = point['price'] - last[0]['price']
             if gap <= threshold and full_span <= max_span:
@@ -41,7 +70,9 @@ def _observe_zone(rows, lower, upper, formed_index, atr):
 
     The initial approach needs a preceding bar wholly outside the zone.
     Incomplete horizons are explicitly censored, not silently discarded.
+    `atr` may be a scalar float or a point-in-time ATR series indexed by bar.
     """
+    is_series = isinstance(atr, (list, tuple))
     events = []
     censored = 0
     previous_side = None
@@ -56,6 +87,7 @@ def _observe_zone(rows, lower, upper, formed_index, atr):
                 censored += 1
                 next_eligible = len(rows)
             else:
+                bar_atr = (atr[i] or atr[formed_index]) if is_series else atr
                 future = rows[i + 1:i + 1 + REACTION_HORIZON]
                 if previous_side == 'above':
                     favorable = max(x.high for x in future) - upper
@@ -64,8 +96,8 @@ def _observe_zone(rows, lower, upper, formed_index, atr):
                     favorable = lower - min(x.low for x in future)
                     adverse = max(x.high for x in future) - lower
                 events.append({'at': bar.time.isoformat(), 'approach_from': previous_side,
-                               'reaction_atr': round(max(0, favorable) / atr, 3),
-                               'adverse_excursion_atr': round(max(0, adverse) / atr, 3),
+                               'reaction_atr': round(max(0, favorable) / bar_atr, 3),
+                               'adverse_excursion_atr': round(max(0, adverse) / bar_atr, 3),
                                'horizon_bars': REACTION_HORIZON})
                 next_eligible = i + REACTION_HORIZON + 1
             previous_side = None
@@ -121,27 +153,43 @@ def analyze_zones(rows, timeframe, max_zones=6):
     if len(rows) < 40:
         return {'timeframe': timeframe, 'status': 'insufficient_data', 'zones': [],
                 'warnings': ['Need at least 40 closed candles']}
-    trs = [max(rows[i].high - rows[i].low,
-               abs(rows[i].high - rows[i-1].close),
-               abs(rows[i].low - rows[i-1].close)) for i in range(1, len(rows))]
-    atr = sum(trs[-14:]) / 14
-    if atr <= 0:
+    atr_series = compute_atr14_series(rows)
+    atr = atr_series[-1]
+    if atr is None or atr <= 0:
         return {'timeframe': timeframe, 'status': 'insufficient_data', 'zones': [],
                 'warnings': ['ATR must be positive']}
     highs, lows = _swing_points(rows)
-    points = ([{'price': x['price'], 'time': x['time'], 'kind': 'swing_high'} for x in highs] +
-              [{'price': x['price'], 'time': x['time'], 'kind': 'swing_low'} for x in lows])
-    clusters = _bounded_clusters(points, atr)
+    row_index = {r.time.isoformat(): i for i, r in enumerate(rows)}
+    raw_points = (
+        [{'price': x['price'], 'time': x['time'], 'kind': 'swing_high'} for x in highs]
+        + [{'price': x['price'], 'time': x['time'], 'kind': 'swing_low'} for x in lows]
+    )
+    points = []
+    for p in raw_points:
+        confirm_idx = row_index[p['time']] + SWING_CONFIRMATION_BARS
+        if confirm_idx >= len(rows):
+            continue
+        confirm_atr = atr_series[confirm_idx]
+        if confirm_atr is None or confirm_atr <= 0:
+            continue
+        points.append({**p, 'confirm_index': confirm_idx, 'confirm_atr': confirm_atr})
+
+    clusters = _bounded_clusters(points, atr=None)
     latest = rows[-1]
     recent_times = {r.time.isoformat() for r in rows[-50:]}
-    row_index = {r.time.isoformat(): i for i,r in enumerate(rows)}
     candidates = []
     for group in clusters:
         if len(group) < 2:
             continue
+        formed_index = max(row_index[p['time']] for p in group) + SWING_CONFIRMATION_BARS
+        if formed_index >= len(rows):
+            continue  # never publish a zone without confirmed constituent pivots
+        formation_atr = atr_series[formed_index]
+        if formation_atr is None or formation_atr <= 0:
+            continue
         center = sum(p['price'] for p in group) / len(group)
-        lower = group[0]['price'] - ZONE_PADDING_ATR * atr
-        upper = group[-1]['price'] + ZONE_PADDING_ATR * atr
+        lower = group[0]['price'] - ZONE_PADDING_ATR * formation_atr
+        upper = group[-1]['price'] + ZONE_PADDING_ATR * formation_atr
         if latest.close > upper:
             interaction = 'close_above'
         elif latest.close < lower:
@@ -149,10 +197,7 @@ def analyze_zones(rows, timeframe, max_zones=6):
         else:
             interaction = 'inside'
         recent = sum(p['time'] in recent_times for p in group)
-        formed_index = max(row_index[p['time']] for p in group) + SWING_CONFIRMATION_BARS
-        if formed_index >= len(rows):
-            continue  # never publish a zone without confirmed constituent pivots
-        observations = _observe_zone(rows, lower, upper, formed_index, atr)
+        observations = _observe_zone(rows, lower, upper, formed_index, atr_series)
         candidates.append({
             'lower': round(lower, 3), 'upper': round(upper, 3),
             'center': round(center, 3), 'pivot_count': len(group),
@@ -163,35 +208,52 @@ def analyze_zones(rows, timeframe, max_zones=6):
             'evidence': 'clustered_confirmed_swings',
             'quality': 'unrated', 'breakout_quality': 'not_evaluated',
             'formed_after': rows[formed_index].time.isoformat(),
+            'formation_atr14': round(formation_atr, 6),
             **observations,
         })
     candidates.sort(key=lambda z: (abs(z['distance_from_latest_close_atr']),
                                    -z['recent_pivot_count'], z['center']))
+    warnings = []
+    if timeframe in TIMEFRAME_INTERVALS:
+        suspicious_count = sum(
+            1 for g in detect_gaps([r.time for r in rows], timeframe)
+            if g['gap_type'] == 'suspicious_gap'
+        )
+        if suspicious_count:
+            warnings.append(f'{suspicious_count} suspicious_gap(s) detected in analysis window')
     return {
         'timeframe': timeframe, 'status': 'observed',
         'data_through': latest.time.isoformat(), 'atr14': round(atr, 6),
         'cluster_threshold_atr': CLUSTER_THRESHOLD_ATR,
         'max_cluster_span_atr': MAX_CLUSTER_SPAN_ATR,
         'zones': candidates[:max_zones], 'total_candidate_zones': len(candidates),
-        'warnings': [],
+        'warnings': warnings,
     }
 
 
-def build_key_zone_snapshot(db, limit=300, max_zones=6):
+def build_key_zone_snapshot(db, symbol=None, limit=300, max_zones=6, as_of: datetime | None = None):
+    target_symbol = symbol or settings.mt5_symbol
+    if target_symbol != settings.mt5_symbol:
+        raise ValueError('Only the configured MT5 symbol is supported')
     if not 40 <= limit <= 2000:
         raise ValueError('limit must be between 40 and 2000')
     if not 1 <= max_zones <= 20:
         raise ValueError('max_zones must be between 1 and 20')
+    ref_as_of = _ensure_utc(as_of) if as_of is not None else None
     states = {}
     for tf in TIMEFRAMES:
-        rows = db.scalars(select(Candle).where(
-            Candle.symbol == settings.mt5_symbol,
+        stmt = select(Candle).where(
+            Candle.symbol == target_symbol,
             Candle.timeframe == tf,
-        ).order_by(Candle.time.desc()).limit(limit)).all()
+        )
+        if ref_as_of is not None:
+            stmt = stmt.where(Candle.time <= ref_as_of)
+        rows = db.scalars(stmt.order_by(Candle.time.desc()).limit(limit)).all()
         states[tf] = analyze_zones(list(reversed(rows)), tf, max_zones)
     return {
-        'symbol': settings.mt5_symbol,
+        'symbol': target_symbol,
         'generated_at_utc': datetime.now(timezone.utc).isoformat(),
+        'as_of_utc': ref_as_of.isoformat() if ref_as_of is not None else None,
         'mode': 'candidate_zones_with_observations', 'timeframes': states,
         'confluence_groups': _confluence_groups(states),
         'limitations': [
